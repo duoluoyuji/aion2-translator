@@ -18,6 +18,16 @@ public sealed class Aion2GameReader : IDisposable
     private int _handleRenewMaskIndex;
     private int _reopenCount;
     private int _locateFailures;
+    private ChatBuildProfile? _liveProfile;
+    private DateTime _lastRelocate = DateTime.MinValue;
+    private int _headerFailures;
+    private bool _disposed;
+    private bool _cacheSaved;
+    private int _cacheStrikes;
+
+
+    /// <summary>当前生效的布局：客户端更新后可由 _liveProfile 覆盖启动时那条。</summary>
+    private ChatBuildProfile P => _liveProfile ?? Profile;
     private DateTime _reopenWindowStart = DateTime.MinValue;
 
     private readonly SafeProcessHandle _handle;
@@ -238,6 +248,7 @@ public sealed class Aion2GameReader : IDisposable
                 {
                     var cacheProfile = ChatProfileCache.ToProfile(cached);
                     DiagLog?.Invoke("使用本机缓存布局：" + cacheProfile.Name + "（" + cached.SavedAt + "）");
+                    // （不需要标记：失效时 NoteBadTable 会直接删缓存）
                     return new Aion2GameReader(handle, pid, baseAddress, imageBytes, cacheProfile, "已连接 AION2 · 缓存布局");
                 }
 
@@ -250,19 +261,8 @@ public sealed class Aion2GameReader : IDisposable
                     return null;
                 }
                 matched = located;
-                DiagLog?.Invoke("已按特征码自动定位布局：" + matched.Name);
-                ChatProfileCache.Save(new ChatProfileCache.Entry
-                {
-                    Sha256 = sha,
-                    Name = matched.Name,
-                    ImageBytes = imageBytes,
-                    RootGetterRva = matched.RootGetterRva,
-                    WeakRva = matched.WeakRva,
-                    CountRva = matched.CountRva,
-                    ChunksRva = matched.ChunksRva,
-                    OwnerOffset = 1208,
-                    TableOffset = 48,
-                });
+                matched = located;
+                DiagLog?.Invoke("已按特征码自动定位布局：" + matched.Name + "（读到记录后才会写入本机缓存）");
             }
 
             var status = "已连接 AION2 · " + matched.Name;
@@ -285,7 +285,30 @@ public sealed class Aion2GameReader : IDisposable
 
         var (pattern, mask) = ChatBuildProfiles.Compile(ChatBuildProfiles.RootGetterPattern);
 
-        // ① 先按已知 profile 的 RootGetter 位置直接读（最省、最稳）：命中就不用全模块扫描
+        // ⓪ 先按模块大小匹配“已实测 RVA”直读（换版本只改这张表，最省事）
+        foreach (var known in KnownBySize)
+        {
+            if (known.ImageBytes != imageBytes) continue;
+            var probe = new byte[89];
+            if (!memory.Read(baseAddress + known.RootGetter, probe)) continue;
+            if (!ChatBuildProfiles.MatchPattern(probe, ChatBuildProfiles.RootGetterPattern)) continue;
+            DiagLog?.Invoke("按模块大小命中已实测布局：size=" + imageBytes + " RootGetter=0x" + known.RootGetter.ToString("X"));
+            return baseProfile with
+            {
+                RootGetterRva = known.RootGetter,
+                WeakRva = known.Weak,
+                CountRva = known.Count,
+                ChunksRva = known.Chunks,
+                VtableRva = 0,
+                DataRva = 0,
+                ClassRva = 0,
+                PropertyVtableRva = 0,
+                ChatNameRva = 0,
+                RelaxedLayout = true,
+            };
+        }
+
+        // ① 再按已知 profile 的 RootGetter 位置直接读（最省、最稳）：命中就不用全模块扫描
         ulong? hit = null;
         foreach (var known in ChatBuildProfiles.All)
         {
@@ -477,12 +500,41 @@ public sealed class Aion2GameReader : IDisposable
     /// <summary>两种记录布局：A（336 字节）与 B（288 字节）。哪套能解出数据就用哪套。</summary>
     internal readonly record struct RecordLayout(string Name, int RecordBytes, int BodyOffset, int SenderOffset, int ChannelOffset);
 
+    /// <summary>已实测过的客户端（按模块大小识别，避免每次扫特征码）：RootGetter / Weak / Count / Chunks。</summary>
+    private static readonly (ulong ImageBytes, ulong RootGetter, ulong Weak, ulong Count, ulong Chunks)[] KnownBySize =
+    {
+        (427851776UL, 151498448UL, 255086616UL, 248289716UL, 248289696UL),   // 紫P 2026-11-07
+        (418390016UL, 152640480UL, 261572216UL, 254671396UL, 254671376UL),   // Steam 2026-12-17
+    };
+
     private static readonly RecordLayout[] Layouts =
     {
         new("A", 336, 16, 40, 120),
         new("B", 288, 80, 24, 104),
     };
 
+    /// <summary>真正读到记录后才把当前布局写进本机缓存（避免把“能定位但读不出记录”的坏布局缓存下来）。</summary>
+    private void SaveDiscoveredLayoutIfNeeded()
+    {
+        if (_cacheSaved) return;
+        var loc = _chatLocation;
+        if (loc is null) return;
+        _cacheSaved = true;
+        var p = _liveProfile ?? Profile;
+        ChatProfileCache.Save(new ChatProfileCache.Entry
+        {
+            Sha256 = p.ImageSha256,
+            Name = p.Name,
+            ImageBytes = ImageBytes,
+            RootGetterRva = p.RootGetterRva,
+            WeakRva = p.WeakRva,
+            CountRva = p.CountRva,
+            ChunksRva = p.ChunksRva,
+            OwnerOffset = loc.OwnerOffset,
+            TableOffset = loc.TableOffset,
+        });
+        DiagLog?.Invoke("已写入本机布局缓存：owner+" + loc.OwnerOffset + " table+" + loc.TableOffset);
+    }
     public IReadOnlyList<GameMessage> Snapshot()
     {
         var snapshot = ReadChatHeaderWithRetry();
@@ -491,6 +543,7 @@ public sealed class Aion2GameReader : IDisposable
             LastSnapshotNote = "聊天结构读取失败（" + LastHeaderError + "）";
             return Array.Empty<GameMessage>();
         }
+
 
         List<GameMessage> best = new();
         var usedLayout = "-";
@@ -504,6 +557,9 @@ public sealed class Aion2GameReader : IDisposable
             }
             if (best.Count > 0) break;
         }
+
+        // 读到了记录，说明这套布局真的可用，此时才写缓存
+        if (best.Count > 0) SaveDiscoveredLayoutIfNeeded();
 
         if (best.Count > 0)
         {
@@ -582,7 +638,7 @@ public sealed class Aion2GameReader : IDisposable
             foreach (var right in slots)
             {
                 var gap = right.Offset - left.Offset;
-                if (gap < 200 || gap > 400) continue;
+                if (gap < 160 || gap > 560) continue;
                 gapCount[gap] = gapCount.TryGetValue(gap, out var n) ? n + 1 : 1;
             }
         if (gapCount.Count == 0) return null;
@@ -675,9 +731,9 @@ public sealed class Aion2GameReader : IDisposable
         if (_dumped) return;
         _dumped = true;
 
-        DiagLog?.Invoke("诊断 base=0x" + ImageBase.ToString("X") + " imageBytes=" + ImageBytes + " 布局=" + Profile.Name
-                        + (Profile.RelaxedLayout ? "(自动定位)" : "(表内偏移)"));
-        DiagLog?.Invoke("诊断 WeakRva=" + Profile.WeakRva + " CountRva=" + Profile.CountRva + " ChunksRva=" + Profile.ChunksRva);
+        DiagLog?.Invoke("诊断 base=0x" + ImageBase.ToString("X") + " imageBytes=" + ImageBytes + " 布局=" + P.Name
+                        + (P.RelaxedLayout ? "(自动定位)" : "(表内偏移)"));
+        DiagLog?.Invoke("诊断 WeakRva=" + P.WeakRva + " CountRva=" + P.CountRva + " ChunksRva=" + P.ChunksRva);
         DiagLog?.Invoke("诊断 owner=0x" + snapshot.Owner.ToString("X") + " chat=0x" + snapshot.Chat.ToString("X") + " serial=" + snapshot.Serial);
 
         var table = new byte[80];
@@ -718,7 +774,7 @@ public sealed class Aion2GameReader : IDisposable
         foreach (var channel in snapshot.Channels.Values)
         {
             if (channel.Count <= 0) continue;
-            var take = Math.Min(channel.Count, Profile.MaximumRecordsPerChannel);
+            var take = Math.Min(channel.Count, P.MaximumRecordsPerChannel);
             var start = channel.Address + (ulong)((channel.Count - take) * layout.RecordBytes);
             var block = new byte[take * layout.RecordBytes];
             if (!_memory.Read(start, block)) continue;
@@ -737,8 +793,217 @@ public sealed class Aion2GameReader : IDisposable
 
     private string LastHeaderError = "";
 
+    /// <summary>
+    /// 连续失败说明“启动时用的那条布局已经过期”（客户端更新过）：
+    /// 达到阈值就强制重新按特征码定位一次，并把新布局替换成当前生效布局。
+    /// </summary>
+    private void NoteHeaderFailure()
+    {
+        _headerFailures++;
+        if (_headerFailures < 5) return;
+        if ((DateTime.UtcNow - _lastRelocate).TotalSeconds < 20) return;
+        _lastRelocate = DateTime.UtcNow;
+        _headerFailures = 0;
+
+        var located = LocateByPattern(_memory, ImageBase, ImageBytes, Profile.ImageSha256, out var reason);
+        if (located is not null)
+        {
+            _liveProfile = located;
+            _chatLocation = null;      // 布局变了，聊天对象也要重新找
+            _locateFailures = 0;
+            DiagLog?.Invoke("客户端布局已变化，重新定位成功：" + located.Name +
+                            " Weak=" + located.WeakRva + " Count=" + located.CountRva + " Chunks=" + located.ChunksRva);
+        }
+        else
+        {
+            DiagLog?.Invoke("客户端布局已变化，重新定位失败：" + reason);
+        }
+    }
+    /// <summary>
+    /// 刚挂上游戏时先定位一次：此时还没大量读内存，最接近独立探测工具的环境。
+    /// 成功就缓存偏移，后面轮询直接用，避免“探测工具能扫到、主程序扫不到”。
+    /// </summary>
+    public bool PrimeLocate(out string note)
+    {
+        note = "";
+        try
+        {
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var baseAddress = ImageBase;
+                var weak = new byte[8];
+                if (_memory.Read(baseAddress + P.WeakRva, weak))
+                {
+                    var index = BinaryPrimitives.ReadInt32LittleEndian(weak);
+                    var serial = BinaryPrimitives.ReadInt32LittleEndian(weak.AsSpan(4));
+                    if (_memory.ReadU64(baseAddress + P.ChunksRva, out var chunks) && _memory.IsPointer(chunks) &&
+                        _memory.ReadU64(chunks + (ulong)((long)(index >> 16) * 8), out var map) && _memory.IsPointer(map))
+                    {
+                        var slot = new byte[24];
+                        if (_memory.Read(map + (ulong)((long)(index & 0xFFFF) * 24), slot))
+                        {
+                            var owner = BinaryPrimitives.ReadUInt64LittleEndian(slot);
+                            if (_memory.IsPointer(owner))
+                            {
+                                // 先用“已实测偏移对”耐心重试（后台线程里跑，界面不受影响）
+                                // 轻量探测：只读 3 组已知偏移，绝不扫描（突发扫描会触发读取限制）
+                                var located = ChatStructureLocator.LightProbe(_memory, owner);
+                                {
+                                    _chatLocation = located;
+                                    _locateFailures = 0;
+                                    note = "owner+" + located.OwnerOffset + " table+" + located.TableOffset +
+                                           " (score=" + located.Score + ")";
+                                    DiagLog?.Invoke("挂载后预定位成功：" + note);
+                                    return true;
+                                }
+                                note = "预定位失败：owner=0x" + owner.ToString("X") + "；候选：" + ChatStructureLocator.TopCandidates;
+                            }
+                            else note = "预定位失败：owner 指针无效";
+                        }
+                        else note = "预定位失败：读不到区块槽";
+                    }
+                    else note = "预定位失败：区块表/map 不可用";
+                }
+                else note = "预定位失败：读不到全局指针";
+                Thread.Sleep(600);
+            }
+        }
+        catch (Exception ex)
+        {
+            note = "预定位异常：" + ex.Message;
+        }
+        DiagLog?.Invoke("挂载后预定位：" + note);
+        return false;
+    }
+
+    /// <summary>
+    /// 读到的频道表明显不对：如果当前用的是“缓存/表内布局”，连续几次就把它丢掉并重新定位。
+    /// 这样客户端更新后，用户什么都不用做，程序自己会换新布局。
+    /// </summary>
+    /// <summary>把整条链路每一步的原始字节导出，用于和能读通的探测工具对照（诊断用）。</summary>
+    public string DiagnoseChain()
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            var baseAddress = ImageBase;
+            sb.Append("ImageBase=0x").Append(baseAddress.ToString("X")).Append(" ImageBytes=").Append(ImageBytes).Append('\n');
+            sb.Append("RVA: RootGetter=0x").Append(P.RootGetterRva.ToString("X"))
+              .Append(" Weak=0x").Append(P.WeakRva.ToString("X"))
+              .Append(" Count=0x").Append(P.CountRva.ToString("X"))
+              .Append(" Chunks=0x").Append(P.ChunksRva.ToString("X")).Append('\n');
+
+            var weak = new byte[8];
+            if (!_memory.Read(baseAddress + P.WeakRva, weak)) { sb.Append("读弱引用失败 err=").Append(_memory.LastError).Append(" addr=0x").Append(_memory.LastFailedAddress.ToString("X")).Append('\n'); return sb.ToString(); }
+            var index = BinaryPrimitives.ReadInt32LittleEndian(weak);
+            var serial = BinaryPrimitives.ReadInt32LittleEndian(weak.AsSpan(4));
+            sb.Append("weak=").Append(Convert.ToHexString(weak)).Append(" index=").Append(index).Append(" serial=").Append(serial).Append('\n');
+
+            _memory.ReadI32(baseAddress + P.CountRva, out var count);
+            sb.Append("count=").Append(count).Append('\n');
+
+            if (!_memory.ReadU64(baseAddress + P.ChunksRva, out var chunks)) { sb.Append("读 chunks 失败 err=").Append(_memory.LastError).Append('\n'); return sb.ToString(); }
+            sb.Append("chunks=0x").Append(chunks.ToString("X")).Append('\n');
+
+            var mapAddr = chunks + (ulong)((long)(index >> 16) * 8);
+            if (!_memory.ReadU64(mapAddr, out var map)) { sb.Append("读 map 失败 addr=0x").Append(mapAddr.ToString("X")).Append('\n'); return sb.ToString(); }
+            sb.Append("map=0x").Append(map.ToString("X")).Append('\n');
+
+            var slotAddr = map + (ulong)((long)(index & 0xFFFF) * 24);
+            var slot = new byte[24];
+            if (!_memory.Read(slotAddr, slot)) { sb.Append("读 slot 失败 addr=0x").Append(slotAddr.ToString("X")).Append('\n'); return sb.ToString(); }
+            sb.Append("slotAddr=0x").Append(slotAddr.ToString("X")).Append(" slot=").Append(Convert.ToHexString(slot)).Append('\n');
+
+            var owner = BinaryPrimitives.ReadUInt64LittleEndian(slot);
+            sb.Append("owner=0x").Append(owner.ToString("X")).Append('\n');
+            if (!_memory.IsPointer(owner)) { sb.Append("owner 不是指针\n"); return sb.ToString(); }
+
+            var head = new byte[64];
+            if (_memory.Read(owner, head)) sb.Append("owner[0..64]=").Append(Convert.ToHexString(head)).Append('\n');
+            else sb.Append("读 owner 头失败 err=").Append(_memory.LastError).Append('\n');
+
+            foreach (var off in new[] { 1208, 1224, 1240, 1256, 1272 })
+            {
+                if (_memory.ReadU64(owner + (ulong)off, out var ptr))
+                {
+                    sb.Append("owner+").Append(off).Append(" = 0x").Append(ptr.ToString("X"));
+                    if (_memory.IsPointer(ptr))
+                    {
+                        var t = new byte[80];
+                        if (_memory.Read(ptr + 48, t))
+                        {
+                            sb.Append("  [ptr+48 80字节]=").Append(Convert.ToHexString(t));
+                            var score = ChatStructureLocator.ScoreTable(_memory, t, out var why);
+                            sb.Append("  评分=").Append(score).Append(" 说明=").Append(why);
+                        }
+                        else sb.Append("  (读 ptr+48 失败 err=").Append(_memory.LastError).Append(" addr=0x").Append(_memory.LastFailedAddress.ToString("X")).Append(")");
+                    }
+                    sb.Append('\n');
+                }
+                else
+                {
+                    sb.Append("owner+").Append(off).Append(" 读取失败 err=").Append(_memory.LastError)
+                      .Append(" addr=0x").Append(_memory.LastFailedAddress.ToString("X")).Append('\n');
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            sb.Append("诊断异常：").Append(ex.Message).Append('\n');
+        }
+        return sb.ToString();
+    }
+
+    private bool _ownerDumped;
+    private string _lastParseNote = "";
+
+    /// <summary>把 owner 附近几个地址的内存区域属性打出来：能判定 owner 是不是一个有效对象。</summary>
+    private void DumpOwnerPages(ulong owner)
+    {
+        if (_ownerDumped) return;
+        _ownerDumped = true;
+        foreach (var off in new ulong[] { 0, 512, 1208, 1240, 4096 })
+        {
+            var addr = owner + off;
+            var size = System.Runtime.InteropServices.Marshal.SizeOf<Win32.MemoryBasicInformation>();
+            if (Win32.VirtualQueryEx(_handle, (IntPtr)(long)addr, out var mbi, (IntPtr)size) == IntPtr.Zero)
+            {
+                DiagLog?.Invoke("owner页 0x" + addr.ToString("X") + " (+" + off + ") : 查询失败");
+                continue;
+            }
+            var regionBase = (ulong)mbi.BaseAddress.ToInt64();
+            DiagLog?.Invoke("owner页 0x" + addr.ToString("X") + " (+" + off + ") : state=0x" + mbi.State.ToString("X") +
+                            " protect=0x" + mbi.Protect.ToString("X") + " region=0x" + regionBase.ToString("X") +
+                            " size=0x" + mbi.RegionSize.ToInt64().ToString("X"));
+        }
+    }
+
+    private void NoteBadTable()
+    {
+        _cacheStrikes++;
+        if (_cacheStrikes < 3) return;
+        _cacheStrikes = 0;
+
+        if (_chatLocation is not null)
+        {
+            DiagLog?.Invoke("缓存偏移连续失效，已丢弃并重新定位");
+            _chatLocation = null;
+        }
+        if (_liveProfile is not null)
+        {
+            DiagLog?.Invoke("缓存布局连续失效，已丢弃并重新定位");
+            _liveProfile = null;
+        }
+        // 缓存可能已经过期：直接删掉，让它下次用特征码重新定位（用户不需要手动删文件）
+        ChatProfileCache.Remove(Profile.ImageSha256);
+        DiagLog?.Invoke("已自动删除本机布局缓存，改用特征码重新定位");
+        _locateFailures = 0;
+        _lastLocateAttempt = DateTime.MinValue;
+    }
+
     private ChatSnapshot? ReadChatHeaderWithRetry()
     {
+        if (_disposed) { LastHeaderError = "已停止"; return null; }
         for (var attempt = 0; attempt < 3; attempt++)
         {
             var snap = ReadChatHeader();
@@ -756,7 +1021,7 @@ public sealed class Aion2GameReader : IDisposable
         var weakOk = false;
         for (var attempt = 0; attempt < 10 && !weakOk; attempt++)
         {
-            weakOk = _memory.Read(baseAddress + Profile.WeakRva, weak);
+            weakOk = _memory.Read(baseAddress + P.WeakRva, weak);
             if (weakOk) break;
 
             var readErr = _memory.LastError;
@@ -768,7 +1033,7 @@ public sealed class Aion2GameReader : IDisposable
                 _reopenWindowStart = DateTime.UtcNow;
                 _reopenCount = 0;
             }
-            if ((readErr == 5 || readErr == 6)
+            if ((readErr == 5 || readErr == 6 || readErr == 299)
                 && (DateTime.UtcNow - _lastHandleRenew).TotalSeconds > 5
                 && _reopenCount < 12)
             {
@@ -799,14 +1064,30 @@ public sealed class Aion2GameReader : IDisposable
             }
             Thread.Sleep(40);
         }
-        if (!weakOk) { LastHeaderError = "读不到全局指针（错误 " + _memory.LastError + "）"; return null; }
+        if (!weakOk)
+        {
+            LastHeaderError = "读不到全局指针：addr=0x" + _memory.LastFailedAddress.ToString("X") + " len=" + _memory.LastFailedLength + " err=" + _memory.LastError;
+            NoteHeaderFailure();
+            return null;
+        }
         var index = BinaryPrimitives.ReadInt32LittleEndian(weak);
         var serial = BinaryPrimitives.ReadInt32LittleEndian(weak.AsSpan(4));
 
-        if (!_memory.ReadI32(baseAddress + Profile.CountRva, out var count)) { LastHeaderError = "读不到计数"; return null; }
+        if (!_memory.ReadI32(baseAddress + P.CountRva, out var count))
+        {
+            LastHeaderError = "读不到计数";
+            NoteHeaderFailure();
+            return null;
+        }
+        if (index < 0 || index >= count || count > 3_000_000 || serial <= 0)
+        {
+            LastHeaderError = "索引/序号异常 index=" + index + " count=" + count + " serial=" + serial;
+            NoteHeaderFailure();
+            return null;
+        }
         if (index < 0 || index >= count || count > 3_000_000 || serial <= 0) { LastHeaderError = "索引/序号异常 index=" + index + " count=" + count + " serial=" + serial; return null; }
 
-        if (!_memory.ReadU64(baseAddress + Profile.ChunksRva, out var chunks)) { LastHeaderError = "读不到区块表"; return null; }
+        if (!_memory.ReadU64(baseAddress + P.ChunksRva, out var chunks)) { LastHeaderError = "读不到区块表"; return null; }
         if (!_memory.IsPointer(chunks)) { LastHeaderError = "区块表指针无效"; return null; }
         if (!_memory.ReadU64(chunks + (ulong)((long)(index >> 16) * 8), out var map)) { LastHeaderError = "读不到区块 map"; return null; }
         if (!_memory.IsPointer(map)) { LastHeaderError = "区块 map 指针无效"; return null; }
@@ -815,14 +1096,14 @@ public sealed class Aion2GameReader : IDisposable
         var slot = new byte[24];
         if (!_memory.Read(slotAddress, slot)) { LastHeaderError = "读不到区块槽"; return null; }
         if (BinaryPrimitives.ReadInt32LittleEndian(slot.AsSpan(16)) != serial) { LastHeaderError = "区块槽序号不符"; return null; }
-        if ((BinaryPrimitives.ReadInt32LittleEndian(slot.AsSpan(8)) & 0x30200000) != 0) return null;
+        if ((BinaryPrimitives.ReadInt32LittleEndian(slot.AsSpan(8)) & 0x30200000) != 0) { LastHeaderError = "区块槽状态位异常"; return null; }
 
         var owner = BinaryPrimitives.ReadUInt64LittleEndian(slot);
-        if (!_memory.IsPointer(owner)) return null;
+        if (!_memory.IsPointer(owner)) { LastHeaderError = "owner 指针无效"; return null; }
 
         var ownerHeader = new byte[40];
-        if (!_memory.Read(owner, ownerHeader)) return null;
-        if (BinaryPrimitives.ReadInt32LittleEndian(ownerHeader.AsSpan(12)) != index) return null;
+        if (!_memory.Read(owner, ownerHeader)) { LastHeaderError = "读不到 owner 头"; return null; }
+        if (BinaryPrimitives.ReadInt32LittleEndian(ownerHeader.AsSpan(12)) != index) { LastHeaderError = "owner+12 与索引不符"; return null; }
 
         // 聊天对象的偏移不再写死：先用上次命中的偏移，失败再按“频道表结构”现场扫描
         ulong chat = 0;
@@ -839,12 +1120,16 @@ public sealed class Aion2GameReader : IDisposable
             if (_locateFailures >= 3 && (DateTime.UtcNow - _lastLocateAttempt).TotalSeconds < 60) backoffSeconds = 60;
             if ((DateTime.UtcNow - _lastLocateAttempt).TotalSeconds < backoffSeconds)
             {
-                LastHeaderError = "结构定位退避中";
+                var c0 = ChatStructureLocator.TopCandidates;
+                if (c0.Length > 200) c0 = c0[..200] + "…";
+                LastHeaderError = "正在自动重定位（第 " + _locateFailures + " 次）；owner=0x" + owner.ToString("X") +
+                                  " index=" + index + " serial=" + serial + "；上次候选：" + c0;
                 return null;
             }
             _lastLocateAttempt = DateTime.UtcNow;
 
-            var located = ChatStructureLocator.Find(_memory, owner);
+            // 轻量探测：只读 3 组已知偏移，不做全量扫描
+            var located = ChatStructureLocator.LightProbe(_memory, owner);
             if (located is not null)
             {
                 _chatLocation = located;
@@ -856,25 +1141,47 @@ public sealed class Aion2GameReader : IDisposable
             }
             else if (_memory.ReadU64(owner + 1208, out var fallbackChat) && _memory.IsPointer(fallbackChat))
             {
-                // 结构扫描失败时退回原偏移，至少保持旧版本可用
-                chat = fallbackChat;
-                tableOffset = 48;
+                // 兜底偏移也必须通过结构校验，否则就是一张垃圾表（旧版本偏移用在新客户端上）
+                var fallbackTable = new byte[80];
+                if (_memory.Read(fallbackChat + 48, fallbackTable) &&
+                    ChatStructureLocator.ScoreTable(_memory, fallbackTable, out _) > 0)
+                {
+                    chat = fallbackChat;
+                    tableOffset = 48;
+                }
+                else
+                {
+                    _locateFailures++;
+                    var cand = ChatStructureLocator.TopCandidates + "  表头=" + ChatStructureLocator.LastTableHex;
+                    if (cand.Length > 200) cand = cand[..200] + "…";
+                    LastHeaderError = "结构定位失败（owner=0x" + owner.ToString("X") + "）；候选：" + cand;
+                    DiagLog?.Invoke("结构定位候选：" + ChatStructureLocator.TopCandidates);
+                    return null;
+                }
             }
             else
             {
                 _locateFailures++;
-                LastHeaderError = "结构定位失败：owner 附近没有像聊天频道表的数据块";
+                var cand2 = ChatStructureLocator.TopCandidates;
+                if (cand2.Length > 200) cand2 = cand2[..200] + "…";
+                LastHeaderError = "结构定位失败（owner=0x" + owner.ToString("X") + "，owner 附近取不到指针）；候选：" + cand2;
+                DiagLog?.Invoke("结构定位候选：" + ChatStructureLocator.TopCandidates);
+                return null;
+            }
+            {
+                _locateFailures++;
+                LastHeaderError = "结构定位失败：owner 附近没有像聊天频道表的数据块（客户端更新后需要新布局）";
                 return null;
             }
         }
-        if (!_memory.IsPointer(chat)) return null;
+        if (!_memory.IsPointer(chat)) { LastHeaderError = "chat 指针无效"; return null; }
 
         var chatHeader = new byte[40];
-        if (!_memory.Read(chat, chatHeader)) return null;
-        if (!Profile.RelaxedLayout && Profile.VtableRva != 0 && Profile.ClassRva != 0)
+        if (!_memory.Read(chat, chatHeader)) { LastHeaderError = "读不到 chat 头"; return null; }
+        if (!P.RelaxedLayout && P.VtableRva != 0 && P.ClassRva != 0)
         {
-            if (BinaryPrimitives.ReadUInt64LittleEndian(chatHeader) != baseAddress + Profile.VtableRva) return null;
-            if (!_memory.ReadU64(baseAddress + Profile.ClassRva, out var classPtr)) return null;
+            if (BinaryPrimitives.ReadUInt64LittleEndian(chatHeader) != baseAddress + P.VtableRva) return null;
+            if (!_memory.ReadU64(baseAddress + P.ClassRva, out var classPtr)) return null;
             if (BinaryPrimitives.ReadUInt64LittleEndian(chatHeader.AsSpan(16)) != classPtr) return null;
             if ((BinaryPrimitives.ReadInt32LittleEndian(chatHeader.AsSpan(8)) & 0x60000010) != 0) return null;
         }
@@ -887,63 +1194,24 @@ public sealed class Aion2GameReader : IDisposable
             return null;
         }
 
-        var entriesPtr = BinaryPrimitives.ReadUInt64LittleEndian(table);
-        var maskPtr = BinaryPrimitives.ReadUInt64LittleEndian(table.AsSpan(32));
-        var channelsUsed = BinaryPrimitives.ReadInt32LittleEndian(table.AsSpan(8));
-        var channelsCapacity = BinaryPrimitives.ReadInt32LittleEndian(table.AsSpan(12));
-        var entriesCount = BinaryPrimitives.ReadInt32LittleEndian(table.AsSpan(40));
-        var entriesCapacity = BinaryPrimitives.ReadInt32LittleEndian(table.AsSpan(44));
-        var removed = BinaryPrimitives.ReadInt32LittleEndian(table.AsSpan(52));
-
-        if (channelsUsed < 0 || channelsUsed > 128 || channelsUsed > channelsCapacity || channelsCapacity > 4096) return null;
-        if (entriesCount != channelsUsed || entriesCapacity < entriesCount || entriesCapacity > 4096) return null;
-        if (removed < 0 || removed > channelsUsed) return null;
-        if (channelsUsed > 0 && !_memory.IsPointer(entriesPtr)) return null;
-
-        var maskBytes = (channelsUsed + 7) / 8;
-        var mask = new byte[maskBytes];
-        if (_memory.IsPointer(maskPtr))
+        // 频道表解析交给 ChatStructureLocator：它会试多套“条目布局”，
+        // 并把条目数/掩码形态各异的客户端都吃掉（不再用写死的 32/0/8/16/20）。
+        if (!ChatStructureLocator.TryParseChannels(_memory, table, out var parsed, out var parseNote))
         {
-            if (maskBytes > 0 && !_memory.Read(maskPtr, mask)) return null;
+            LastHeaderError = "频道表解析失败：" + parseNote;
+            NoteBadTable();
+            return null;
         }
-        else
-        {
-            if (maskPtr != 0 || maskBytes > 16) return null;
-            table.AsSpan(16, maskBytes).CopyTo(mask);
-        }
-
-        var entries = new byte[channelsUsed * 32];
-        if (entries.Length > 0 && !_memory.Read(entriesPtr, entries)) return null;
 
         var channels = new Dictionary<byte, ChannelInfo>();
-        for (var i = 0; i < channelsUsed; i++)
-        {
-            if ((mask[i / 8] & (1 << (i % 8))) == 0) continue;
-            var entry = entries.AsSpan(i * 32, 32);
-            var code = entry[0];
-            var address = BinaryPrimitives.ReadUInt64LittleEndian(entry.Slice(8));
-            var used = BinaryPrimitives.ReadInt32LittleEndian(entry.Slice(16));
-            var capacity = BinaryPrimitives.ReadInt32LittleEndian(entry.Slice(20));
-            if (code < 1 || code > 23 || channels.ContainsKey(code)) return null;
-            if (used < 0 || used > capacity || capacity > 8192) return null;
-            if (capacity > 0 && !_memory.IsPointer(address)) return null;
-            if (capacity == 0 && address != 0) return null;
-            channels[code] = new ChannelInfo(code, address, used, capacity);
-        }
+        foreach (var c in parsed)
+            channels[c.Code] = new ChannelInfo(c.Code, c.Address, c.Used, c.Capacity);
 
-        if (channels.Count != channelsUsed - removed) { LastHeaderError = "频道数不符（解析 " + channels.Count + "，期望 " + (channelsUsed - removed) + "）"; return null; }
-
-        var tabs = new byte[16];
-        if (!_memory.Read(chat + 208, tabs)) return null;
-        var tabsPtr = BinaryPrimitives.ReadUInt64LittleEndian(tabs);
-        var tabCount = BinaryPrimitives.ReadInt32LittleEndian(tabs.AsSpan(8));
-        var tabCapacity = BinaryPrimitives.ReadInt32LittleEndian(tabs.AsSpan(12));
-        if (tabCount < 0 || tabCount > tabCapacity || tabCapacity > 64) return null;
-        if (tabCount > 0 && !_memory.IsPointer(tabsPtr)) return null;
-        var tabBytes = new byte[tabCount];
-        if (tabCount > 0 && !_memory.Read(tabsPtr, tabBytes)) return null;
-        if (tabBytes.Any(b => b < 1 || b > 23)) return null;
-
+        if (parseNote != _lastParseNote)
+{
+    _lastParseNote = parseNote;
+    DiagLog?.Invoke("频道表解析：" + parseNote + "，频道数 " + channels.Count);
+}
         return new ChatSnapshot(owner, chat, serial, channels);
     }
 
@@ -1084,6 +1352,8 @@ public sealed class Aion2GameReader : IDisposable
 
     public void Dispose()
     {
-        _memory.Dispose();
+        _disposed = true;
+        // 不在停止时关闭句柄：可能有正在进行的读取（否则会抛 ObjectDisposedException）
+        // 句柄在进程退出时统一回收
     }
 }

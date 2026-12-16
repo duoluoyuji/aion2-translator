@@ -18,6 +18,10 @@ public sealed class ProcessMemory : IDisposable
     /// <summary>最近一次读取失败的系统错误码（5=拒绝访问，常见于反作弊回收句柄权限）。</summary>
     public int LastError { get; private set; }
 
+    /// <summary>最近一次读取失败的地址与长度（排查“到底哪个地址读不到”）。</summary>
+    public ulong LastFailedAddress { get; private set; }
+    public int LastFailedLength { get; private set; }
+
     /// <summary>换一个进程句柄（权限被回收后重新 OpenProcess 用）。</summary>
     /// <summary>换一个进程句柄。旧句柄必须释放，否则长时间运行会泄漏内核句柄（数量一满就全盘失效，只能重启）。</summary>
     public void ReplaceHandle(SafeProcessHandle handle)
@@ -58,6 +62,8 @@ public sealed class ProcessMemory : IDisposable
     {
         if (buffer.Length == 0) return false;
         var array = new byte[buffer.Length];
+
+        // 先试 Win32 的 ReadProcessMemory
         if (Win32.ReadProcessMemory(_handle, (IntPtr)(long)address, array, array.Length, out var read) &&
             read.ToInt64() == array.Length)
         {
@@ -65,6 +71,24 @@ public sealed class ProcessMemory : IDisposable
             return true;
         }
         LastError = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        LastFailedAddress = address;
+        LastFailedLength = array.Length;
+
+        // 再试 ntdll 的 NtReadVirtualMemory（有的反作弊只挡前者）
+        try
+        {
+            var status = Win32.NtReadVirtualMemory(_handle, (IntPtr)(long)address, array, (IntPtr)array.Length, out var read2);
+            if (status == 0 && read2.ToInt64() == array.Length)
+            {
+                array.CopyTo(buffer);
+                LastError = 0;
+                return true;
+            }
+        }
+        catch
+        {
+            // ntdll 调用失败就按原错误返回
+        }
         return false;
     }
 
@@ -84,9 +108,49 @@ public sealed class ProcessMemory : IDisposable
         {
             if (TryDirectRead(address, buffer)) return true;
             if (ReadByRegions(address, buffer)) return true;
-            if (attempt < 2) Thread.Sleep(3);
+            if (attempt < 1) Thread.Sleep(2);
         }
         return false;
+    }
+
+    /// <summary>按 4KB 小块读取（每次失败重试 2 次）：反作弊常整段拒绝、小块能读。</summary>
+    public bool ReadInPieces(ulong address, Span<byte> buffer)
+    {
+        foreach (var size in new[] { 4096, 512, 64, 8 })
+        {
+            if (ReadInPiecesWithSize(address, buffer, size)) return true;
+        }
+        return false;
+    }
+
+    private bool ReadInPiecesWithSize(ulong address, Span<byte> buffer, int piece)
+    {
+        var offset = 0;
+        while (offset < buffer.Length)
+        {
+            var want = Math.Min(piece, buffer.Length - offset);
+            var ok = false;
+            for (var attempt = 0; attempt < 3 && !ok; attempt++)
+            {
+                ok = ReadWithinRegion(address + (ulong)offset, buffer.Slice(offset, want));
+                if (!ok) Thread.Sleep(3);
+            }
+            if (!ok) return false;
+            offset += want;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// 快速读取：只尝试一次、不做分块与重试。
+    /// 扫描时用它——否则每次失败的读都要走 4 种分块 × 3 次重试（约 150ms），
+    /// 2 秒预算只能探测十几次，根本扫不完。
+    /// </summary>
+    public bool FastRead(ulong address, Span<byte> buffer)
+    {
+        LastFailedAddress = 0;
+        LastFailedLength = 0;
+        return TryDirectRead(address, buffer);
     }
 
     private bool ReadByRegions(ulong address, Span<byte> buffer)

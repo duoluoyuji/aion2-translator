@@ -64,23 +64,50 @@ public sealed class GameChatSource : IChatSource, IDisposable
         }
         _reader = reader;
         _status = reader.Status;
-
+        // 预定位放到后台：只影响状态文字，绝不阻塞开始/停止
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (reader.PrimeLocate(out var primeNote))
+                {
+                    _status = reader.Status + " · 预定位 " + primeNote;
+                    MainWindow.Log("预定位成功：" + primeNote);
+                }
+                else
+                {
+                    MainWindow.Log("预定位：" + primeNote);
+                }
+            }
+            catch (Exception ex)
+            {
+                MainWindow.Log("预定位异常：" + ex.Message);
+            }
+        }, token);
         _loop = Task.Run(async () =>
         {
             long nextId = 1;
+            var _poll = 0;
+            var _lastBeat = DateTime.UtcNow;
             while (!token.IsCancellationRequested)
             {
                 try
                 {
                     if (_reader is not null)
                     {
+                        _poll++;
+                        if ((DateTime.UtcNow - _lastBeat).TotalSeconds >= 10)
+                        {
+                            _lastBeat = DateTime.UtcNow;
+                            MainWindow.Log("心跳：轮询 " + _poll + " 次，状态=" + _status + "，最近读取=" + _lastNote);
+                        }
                         ReadViaReader(nextId, ref nextId);
                     }
                 }
                 catch (Exception ex)
                 {
                     _status = "读取游戏内存出错：" + ex.Message;
-                    MainWindow.Log("read snapshot error: " + ex);
+                    MainWindow.Log("read snapshot error: " + ex.Message);
                 }
                 try
                 {
@@ -148,8 +175,18 @@ public sealed class GameChatSource : IChatSource, IDisposable
         {
             // 停止时忽略等待异常
         }
+        var stopped = _loop is null || _loop.IsCompleted;
         _loop = null;
-        _reader?.Dispose();
+        if (stopped)
+        {
+            _reader?.Dispose();
+        }
+        else
+        {
+            // 循环没在超时内结束：这时释放句柄会让在飞的读取抛 ObjectDisposedException，
+            // 交给 GC 回收（每次开始都会新建，不影响功能）。
+            MainWindow.Log("读取循环未在超时内结束，本次不主动释放句柄");
+        }
         _reader = null;
         _status = "已停止";
         return Task.CompletedTask;

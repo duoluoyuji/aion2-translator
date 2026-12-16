@@ -66,6 +66,10 @@ public static class Win32
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool ReadProcessMemory(SafeProcessHandle process, IntPtr address, byte[] buffer, int size, out IntPtr read);
 
+    /// <summary>直接走 ntdll：某些反作弊会挡住 ReadProcessMemory，但放行这台“底层”接口。</summary>
+    [DllImport("ntdll.dll")]
+    public static extern int NtReadVirtualMemory(SafeProcessHandle process, IntPtr address, byte[] buffer, IntPtr size, out IntPtr read);
+
     [DllImport("kernel32.dll")]
     public static extern IntPtr VirtualQueryEx(SafeProcessHandle process, IntPtr address, out MemoryBasicInformation info, IntPtr length);
 

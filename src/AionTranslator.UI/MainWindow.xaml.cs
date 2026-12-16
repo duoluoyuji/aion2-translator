@@ -380,7 +380,7 @@ public partial class MainWindow : Window
                 StartButton.Content = "开始翻译";
                 _flushTimer.Stop();
                 await _source.StopAsync();
-                StatusText.Text = "已停止";
+                StatusText.Text = "已停止（点「开始翻译」可重新开始）";
                 Log("source stopped");
             }
         }

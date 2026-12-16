@@ -32,6 +32,9 @@ public sealed class OpenAiTranslator : IDisposable
     private readonly HttpClient _http;
     private readonly Settings _settings;
     private readonly ConcurrentDictionary<string, string> _cache = new(StringComparer.Ordinal);
+
+    /// <summary>译文缓存上限：聊天内容重复率低，超限就整体清空，避免长时间运行内存持续增长。</summary>
+    private const int MaxCacheEntries = 4000;
     private readonly SemaphoreSlim _concurrency;
     private int _roundRobin;
 
@@ -214,6 +217,7 @@ public sealed class OpenAiTranslator : IDisposable
                         {
                             if (parsed.TryGetValue(line.Id, out var translated) && !string.IsNullOrWhiteSpace(translated))
                             {
+                                if (_cache.Count >= MaxCacheEntries) _cache.Clear();
                                 _cache[CacheKey(target, line.Text)] = translated;
                                 map[line.Id] = new TranslationOutcome
                                 {

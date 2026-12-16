@@ -73,6 +73,24 @@ public static class ChatProfileCache
         }
     }
 
+    /// <summary>删掉某个客户端的缓存（布局失效时自动调用，用户不需要手动删文件）。</summary>
+    public static void Remove(string sha256)
+    {
+        if (_path is null || string.IsNullOrWhiteSpace(sha256)) return;
+        try
+        {
+            var list = LoadAll();
+            if (list.RemoveAll(e => e.Sha256.Equals(sha256, StringComparison.OrdinalIgnoreCase)) > 0)
+            {
+                File.WriteAllText(_path, JsonSerializer.Serialize(list, Json), new System.Text.UTF8Encoding(false));
+            }
+        }
+        catch
+        {
+            // 删不掉就算了，运行时会忽略它
+        }
+    }
+
     /// <summary>把缓存条目转成可直接使用的 profile（布局为“宽松”，不需要 vtable/class 校验）。</summary>
     public static ChatBuildProfile ToProfile(Entry entry) => new(
         "缓存-" + entry.Sha256[..Math.Min(8, entry.Sha256.Length)],
